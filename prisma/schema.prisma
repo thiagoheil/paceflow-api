@@ -1,0 +1,671 @@
+// ============================================================================
+// Pace Flow — Schema Prisma (PostgreSQL)
+// ----------------------------------------------------------------------------
+// Multi-tenant por linha: toda tabela de domínio carrega `empresaId`.
+// A camada de persistência SEMPRE filtra por empresaId (derivado do token) —
+// nunca confie no payload do cliente.
+//
+// Decisões de modelagem (Fase 1 → Fase 2):
+//  - Identidade global `User` (e-mail/senha) separada de `Member` (vínculo com
+//    a empresa): permite o mesmo e-mail em N empresas e o fluxo de convite.
+//  - Vínculo com projeto é SEMPRE por FK (`projetoId`); nome só para exibição.
+//  - Contrato do membro embutido em colunas (fonte única de limite/custo).
+//  - `Cargo.modulos` como JSON: estrutura de permissão granular é dinâmica.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================ PLATAFORMA ====================================
+
+/// Identidade global de login (um e-mail pode pertencer a várias empresas)
+model User {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  senhaHash String
+  criadoEm  DateTime @default(now())
+
+  membros Member[]
+
+  @@map("users")
+}
+
+enum AssinaturaStatus {
+  trial
+  ativa
+  inadimplente
+  cancelada
+}
+
+/// Catálogo de planos (cobrança por usuário ativo)
+model Plano {
+  id              String  @id // "free" | "pro" | "business"
+  nome            String
+  precoPorUsuario Decimal @db.Decimal(10, 2)
+  precoOriginal   Decimal? @db.Decimal(10, 2)
+  maxUsuarios     Int? // null = ilimitado
+  recursos        String[]
+  destaque        Boolean @default(false)
+
+  empresas Empresa[]
+
+  @@map("planos")
+}
+
+/// Tenant. Todo dado de domínio pertence a uma empresa.
+model Empresa {
+  id          String           @id @default(uuid())
+  nome        String
+  cnpj        String?
+  logoUrl     String?
+  corPrimaria String?
+  ownerId     String? // Member dono (definido após criação do owner)
+  planoId     String
+  status      AssinaturaStatus @default(trial)
+  trialFim    DateTime?
+  criadoEm    DateTime         @default(now())
+
+  // Config da empresa (1:1 embutida)
+  semanaInicio       Int     @default(1) // 0=dom 1=seg
+  formato24h         Boolean @default(true)
+  metaSemanal        Int     @default(60)
+  tema               String  @default("dark")
+  bloquearAoExceder  Boolean @default(false)
+  alertaAtraso       Boolean @default(true)
+  alertaSemRegistro  Boolean @default(true)
+  alertaResumoSemana Boolean @default(true)
+
+  plano         Plano          @relation(fields: [planoId], references: [id])
+  faturas       Fatura[]
+  membros       Member[]
+  convites      Convite[]
+  cargos        Cargo[]
+  times         Time[]
+  organizacoes  Organizacao[]
+  clientes      Cliente[]
+  projetos      Projeto[]
+  boards        Board[]
+  sessoes       Sessao[]
+  despesas      Expense[]
+  notificacoes  Notification[]
+  liberacoes    LiberacaoHoras[]
+  cardTemplates CardTemplate[]
+
+  @@map("empresas")
+}
+
+enum FaturaStatus {
+  aberta
+  paga
+}
+
+model Fatura {
+  id              String       @id @default(uuid())
+  empresaId       String
+  competencia     String // YYYY-MM
+  usuariosAtivos  Int
+  precoPorUsuario Decimal      @db.Decimal(10, 2)
+  valor           Decimal      @db.Decimal(10, 2)
+  status          FaturaStatus @default(aberta)
+  criadoEm        DateTime     @default(now())
+  pagoEm          DateTime?
+
+  empresa Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+
+  @@unique([empresaId, competencia]) // idempotência: 1 fatura por mês
+  @@map("faturas")
+}
+
+// ============================ PESSOAS E ACESSO ==============================
+
+enum MemberStatus {
+  convidado
+  ativo
+  inativo
+}
+
+enum ContratoTipo {
+  horista
+  fixo
+}
+
+enum ContratoPeriodo {
+  mensal
+  semanal
+}
+
+model Member {
+  id        String       @id @default(uuid())
+  empresaId String
+  userId    String? // null enquanto o convite não foi aceito
+  nome      String
+  email     String
+  avatarUrl String?
+  cargoId   String // FK → Cargo (padrões: admin/gestor/colaborador da empresa)
+  timeId    String?
+  status    MemberStatus @default(convidado)
+  ativo     Boolean      @default(true)
+
+  // Contrato — fonte única de limite de horas e custo
+  custoHora           Decimal         @default(0) @db.Decimal(10, 2)
+  contratoTipo        ContratoTipo    @default(horista)
+  contratoPeriodo     ContratoPeriodo @default(mensal)
+  contratoHorasLimite Decimal         @default(176) @db.Decimal(6, 1)
+  contratoValorMensal Decimal?        @db.Decimal(10, 2)
+  capacidadeSemanal   Decimal         @default(40) @db.Decimal(5, 1)
+
+  // Preferências pessoais (sobrescrevem o config da empresa quando definidas)
+  prefTema         String?
+  prefFormato24h   Boolean?
+  prefSemanaInicio Int?
+  prefTimezone     String?
+
+  criadoEm DateTime @default(now())
+
+  empresa            Empresa          @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  user               User?            @relation(fields: [userId], references: [id])
+  cargo              Cargo            @relation(fields: [cargoId], references: [id])
+  time               Time?            @relation("MembrosDoTime", fields: [timeId], references: [id])
+  timesLiderados     Time[]           @relation("LiderDoTime")
+  alocacoes          ProjetoAlocacao[]
+  sessoes            Sessao[]
+  liberacoes         LiberacaoHoras[] @relation("LiberacaoMembro")
+  cardsResponsavel   BoardCard[]      @relation("CardResponsavel")
+  comentarios        CardComment[]
+  atividades         CardActivity[]
+  notificacoes       Notification[]
+  limitesCapacidade  LimiteHoras[]    @relation("LimiteCapacidadeMembro")
+
+  @@unique([empresaId, email])
+  @@index([empresaId])
+  @@map("members")
+}
+
+/// Convite pendente (e-mail templated com token de aceite)
+model Convite {
+  id        String    @id @default(uuid())
+  empresaId String
+  memberId  String    @unique // Member pré-criado com status=convidado
+  email     String
+  token     String    @unique
+  expiraEm  DateTime
+  aceitoEm  DateTime?
+  criadoEm  DateTime  @default(now())
+
+  empresa Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+
+  @@index([empresaId])
+  @@map("convites")
+}
+
+/// Cargo configurável. `modulos` = JSON { [moduleKey]: {ver, acoes[], escopo, timeIds?, membroIds?} }
+model Cargo {
+  id        String  @id @default(uuid())
+  empresaId String
+  chave     String? // "admin" | "gestor" | "colaborador" para cargos de sistema
+  nome      String
+  modulos   Json
+  sistema   Boolean @default(false)
+  ativo     Boolean @default(true)
+  removivel Boolean @default(true)
+
+  empresa Empresa  @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  membros Member[]
+
+  @@unique([empresaId, chave])
+  @@index([empresaId])
+  @@map("cargos")
+}
+
+model Time {
+  id        String   @id @default(uuid())
+  empresaId String
+  nome      String
+  cor       String
+  liderId   String?
+  criadoEm  DateTime @default(now())
+
+  empresa Empresa  @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  lider   Member?  @relation("LiderDoTime", fields: [liderId], references: [id])
+  membros Member[] @relation("MembrosDoTime")
+
+  @@index([empresaId])
+  @@map("times")
+}
+
+/// Limite de horas versionado por semana (effective-dated).
+/// Pertence a um membro (capacidade de plataforma) OU a uma alocação de projeto.
+model LimiteHoras {
+  id           String   @id @default(uuid())
+  semanaInicio String // YYYY-MM-DD (segunda-feira)
+  horas        Decimal  @db.Decimal(5, 1)
+  definidoPor  String // Member id
+  definidoEm   DateTime @default(now())
+  observacao   String?
+
+  memberId   String?
+  alocacaoId String?
+
+  member   Member?          @relation("LimiteCapacidadeMembro", fields: [memberId], references: [id], onDelete: Cascade)
+  alocacao ProjetoAlocacao? @relation(fields: [alocacaoId], references: [id], onDelete: Cascade)
+
+  @@unique([memberId, semanaInicio])
+  @@unique([alocacaoId, semanaInicio])
+  @@map("limites_horas")
+}
+
+/// Horas extras liberadas para membro+projeto+competência (YYYY-MM)
+model LiberacaoHoras {
+  id          String   @id @default(uuid())
+  empresaId   String
+  membroId    String
+  projetoId   String
+  competencia String // YYYY-MM
+  horas       Decimal  @db.Decimal(5, 1)
+  definidoPor String
+  definidoEm  DateTime @default(now())
+  observacao  String?
+
+  empresa Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  membro  Member  @relation("LiberacaoMembro", fields: [membroId], references: [id], onDelete: Cascade)
+  projeto Projeto @relation(fields: [projetoId], references: [id], onDelete: Cascade)
+
+  @@index([empresaId, membroId, competencia])
+  @@map("liberacoes_horas")
+}
+
+// ============================ CLIENTES E TRABALHO ===========================
+
+/// Cadastro formal (razão social/CNPJ/contatos) — a UI chama de "Organização"
+model Organizacao {
+  id           String   @id @default(uuid())
+  empresaId    String
+  razaoSocial  String
+  nomeFantasia String?
+  cnpj         String?
+  endereco     String?
+  observacoes  String?
+  criadoEm     DateTime @default(now())
+
+  empresa  Empresa   @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  contatos Contato[]
+  clientes Cliente[]
+
+  @@index([empresaId])
+  @@map("organizacoes")
+}
+
+model Contato {
+  id            String  @id @default(uuid())
+  organizacaoId String
+  nome          String
+  cargo         String?
+  email         String?
+  telefone      String?
+
+  organizacao Organizacao @relation(fields: [organizacaoId], references: [id], onDelete: Cascade)
+
+  @@map("contatos")
+}
+
+enum ClienteTipo {
+  fixo
+  projeto
+  interno
+}
+
+enum ClienteStatus {
+  ativo
+  pausado
+  encerrado
+}
+
+/// Conta operacional de cliente (ex-"colmeia"): metas, horários, valor/hora
+model Cliente {
+  id             String        @id @default(uuid())
+  empresaId      String
+  organizacaoId  String?
+  nome           String
+  cor            String
+  tipo           ClienteTipo   @default(fixo)
+  status         ClienteStatus @default(ativo)
+  metaMensal     Decimal       @default(0) @db.Decimal(6, 1)
+  valorHora      Decimal?      @db.Decimal(10, 2)
+  prazo          DateTime?
+  observacoes    String?
+  /// [{dias:[1..5], inicio:"08:00", fim:"17:00"}]
+  horariosPadrao Json          @default("[]")
+  criadoEm       DateTime      @default(now())
+
+  empresa     Empresa        @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  organizacao Organizacao?   @relation(fields: [organizacaoId], references: [id])
+  projetos    Projeto[]
+  boards      Board[]
+  sessoes     Sessao[]
+  despesas    Expense[]
+  templates   CardTemplate[]
+
+  @@index([empresaId])
+  @@map("clientes")
+}
+
+model Projeto {
+  id        String   @id @default(uuid())
+  empresaId String
+  clienteId String
+  nome      String
+  cor       String?
+  valorHora Decimal? @db.Decimal(10, 2) // sobrescreve o do cliente
+  criadoEm  DateTime @default(now())
+
+  cliente    Cliente           @relation(fields: [clienteId], references: [id], onDelete: Cascade)
+  empresa    Empresa           @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  alocacoes  ProjetoAlocacao[]
+  boards     Board[]
+  cards      BoardCard[]
+  sessoes    Sessao[]
+  liberacoes LiberacaoHoras[]
+  templates  CardTemplate[]
+
+  @@unique([clienteId, nome]) // nome único por cliente (exibição consistente)
+  @@index([empresaId])
+  @@map("projetos")
+}
+
+model ProjetoAlocacao {
+  id          String  @id @default(uuid())
+  projetoId   String
+  membroId    String
+  papel       String  @default("executor") // lider | executor | custom
+  horasSemana Decimal @default(8) @db.Decimal(5, 1) // base; histórico em LimiteHoras
+
+  projeto          Projeto       @relation(fields: [projetoId], references: [id], onDelete: Cascade)
+  membro           Member        @relation(fields: [membroId], references: [id], onDelete: Cascade)
+  historicoLimites LimiteHoras[]
+
+  @@unique([projetoId, membroId])
+  @@map("projeto_alocacoes")
+}
+
+// ============================ KANBAN ========================================
+
+model Board {
+  id        String   @id @default(uuid())
+  empresaId String
+  clienteId String
+  projetoId String? // projeto padrão do board
+  nome      String
+  criadoEm  DateTime @default(now())
+
+  empresa    Empresa      @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  cliente    Cliente      @relation(fields: [clienteId], references: [id], onDelete: Cascade)
+  projeto    Projeto?     @relation(fields: [projetoId], references: [id])
+  raias      BoardRaia[]
+  labels     BoardLabel[]
+  cards      BoardCard[]
+  milestones Milestone[]
+
+  @@index([empresaId])
+  @@map("boards")
+}
+
+model BoardRaia {
+  id      String @id @default(uuid())
+  boardId String
+  nome    String
+  cor     String
+  ordem   Int
+
+  board Board       @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  cards BoardCard[]
+
+  @@index([boardId])
+  @@map("board_raias")
+}
+
+model BoardLabel {
+  id      String @id @default(uuid())
+  boardId String
+  nome    String
+  cor     String
+
+  board Board            @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  cards BoardCardLabel[]
+
+  @@index([boardId])
+  @@map("board_labels")
+}
+
+enum MilestoneStatus {
+  ativo
+  concluido
+}
+
+model Milestone {
+  id          String          @id @default(uuid())
+  boardId     String
+  nome        String
+  descricao   String?
+  cor         String
+  dataInicio  DateTime?
+  dataEntrega DateTime?
+  status      MilestoneStatus @default(ativo)
+  criadoEm    DateTime        @default(now())
+
+  board Board       @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  cards BoardCard[]
+
+  @@index([boardId])
+  @@map("milestones")
+}
+
+model BoardCard {
+  id             String    @id @default(uuid())
+  boardId        String
+  raiaId         String
+  titulo         String
+  descricao      String?
+  ordem          Int
+  horasEstimadas Decimal?  @db.Decimal(6, 1)
+  dataInicio     DateTime?
+  dataEntrega    DateTime?
+  projetoId      String? // vínculo canônico por FK
+  milestoneId    String?
+  responsavelId  String?
+  criadoEm       DateTime  @default(now())
+
+  board       Board               @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  raia        BoardRaia           @relation(fields: [raiaId], references: [id], onDelete: Cascade)
+  projeto     Projeto?            @relation(fields: [projetoId], references: [id])
+  milestone   Milestone?          @relation(fields: [milestoneId], references: [id])
+  responsavel Member?             @relation("CardResponsavel", fields: [responsavelId], references: [id])
+  labels      BoardCardLabel[]
+  checklist   CardChecklistItem[]
+  comentarios CardComment[]
+  anexos      CardAttachment[]
+  atividade   CardActivity[]
+  sessoes     Sessao[]
+
+  @@index([boardId, raiaId, ordem])
+  @@map("board_cards")
+}
+
+model BoardCardLabel {
+  cardId  String
+  labelId String
+
+  card  BoardCard  @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  label BoardLabel @relation(fields: [labelId], references: [id], onDelete: Cascade)
+
+  @@id([cardId, labelId])
+  @@map("board_card_labels")
+}
+
+model CardChecklistItem {
+  id        String  @id @default(uuid())
+  cardId    String
+  texto     String
+  concluido Boolean @default(false)
+  ordem     Int     @default(0)
+
+  card BoardCard @relation(fields: [cardId], references: [id], onDelete: Cascade)
+
+  @@map("card_checklist_items")
+}
+
+model CardComment {
+  id       String   @id @default(uuid())
+  cardId   String
+  autorId  String
+  texto    String
+  criadoEm DateTime @default(now())
+
+  card  BoardCard @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  autor Member    @relation(fields: [autorId], references: [id])
+
+  @@map("card_comments")
+}
+
+model CardAttachment {
+  id       String   @id @default(uuid())
+  cardId   String
+  nome     String
+  url      String // object storage (URL assinada); nunca data URL
+  criadoEm DateTime @default(now())
+
+  card BoardCard @relation(fields: [cardId], references: [id], onDelete: Cascade)
+
+  @@map("card_attachments")
+}
+
+/// Trilha de atividade do card — gerada pelo DOMÍNIO a cada mutação
+model CardActivity {
+  id       String   @id @default(uuid())
+  cardId   String
+  autorId  String
+  acao     String
+  criadoEm DateTime @default(now())
+
+  card  BoardCard @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  autor Member    @relation(fields: [autorId], references: [id])
+
+  @@index([cardId])
+  @@map("card_activities")
+}
+
+model CardTemplate {
+  id             String   @id @default(uuid())
+  empresaId      String
+  clienteId      String
+  nome           String
+  icone          String?
+  tituloBase     String? // suporta placeholders {{campo}}
+  descricaoBase  String?
+  raiaId         String?
+  projetoId      String?
+  horasEstimadas Decimal? @db.Decimal(6, 1)
+  labelIds       String[] // labels default (ids de BoardLabel)
+  criadoEm       DateTime @default(now())
+
+  empresa Empresa  @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  cliente Cliente  @relation(fields: [clienteId], references: [id], onDelete: Cascade)
+  projeto Projeto? @relation(fields: [projetoId], references: [id])
+
+  @@index([empresaId, clienteId])
+  @@map("card_templates")
+}
+
+// ============================ TEMPO E DINHEIRO ==============================
+
+enum TimesheetStatus {
+  rascunho
+  submetida
+  aprovada
+  faturada
+}
+
+/// Time entry. O "timesheet" é agregação de sessões por membro+semana.
+model Sessao {
+  id            String          @id @default(uuid())
+  empresaId     String
+  clienteId     String
+  projetoId     String?
+  cardId        String?
+  responsavelId String
+  data          String // YYYY-MM-DD (dia local do registro)
+  inicio        DateTime
+  fim           DateTime
+  duracao       Int // minutos
+  descricao     String?
+  tags          String[]
+  status        TimesheetStatus @default(rascunho)
+  criadoEm      DateTime        @default(now())
+
+  empresa     Empresa    @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  cliente     Cliente    @relation(fields: [clienteId], references: [id], onDelete: Cascade)
+  projeto     Projeto?   @relation(fields: [projetoId], references: [id])
+  card        BoardCard? @relation(fields: [cardId], references: [id])
+  responsavel Member     @relation(fields: [responsavelId], references: [id])
+
+  @@index([empresaId, responsavelId, data])
+  @@index([empresaId, clienteId, data])
+  @@map("sessoes")
+}
+
+enum ExpenseCategoria {
+  ferramenta
+  subcontratado
+  reembolso
+  infra
+  outros
+}
+
+model Expense {
+  id        String           @id @default(uuid())
+  empresaId String
+  clienteId String? // null = despesa geral
+  descricao String
+  valor     Decimal          @db.Decimal(10, 2)
+  data      String // YYYY-MM-DD
+  categoria ExpenseCategoria
+  criadoEm  DateTime         @default(now())
+
+  empresa Empresa  @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  cliente Cliente? @relation(fields: [clienteId], references: [id])
+
+  @@index([empresaId, data])
+  @@map("expenses")
+}
+
+enum NotificationTipo {
+  atribuicao
+  mencao
+  prazo
+  timesheet
+  meta
+  sistema
+}
+
+model Notification {
+  id             String           @id @default(uuid())
+  empresaId      String
+  destinatarioId String
+  tipo           NotificationTipo
+  titulo         String
+  mensagem       String
+  link           String?
+  lida           Boolean          @default(false)
+  criadoEm       DateTime         @default(now())
+
+  empresa      Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  destinatario Member  @relation(fields: [destinatarioId], references: [id], onDelete: Cascade)
+
+  @@index([empresaId, destinatarioId, lida])
+  @@map("notifications")
+}
