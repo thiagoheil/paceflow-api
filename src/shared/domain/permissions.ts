@@ -44,7 +44,7 @@ const mk = (ver: boolean, acoes: string[] = [], escopo: EscopoDados = "todos"): 
   escopo,
 });
 
-export const DEFAULT_CARGO_MODULOS: Record<"admin" | "gestor" | "colaborador", CargoModulos> = {
+export const DEFAULT_CARGO_MODULOS: Record<"admin" | "gestor" | "profissional", CargoModulos> = {
   admin: {
     dashboard: mk(true),
     board: mk(true, [...CRUD, "criarTemplate"]),
@@ -52,8 +52,9 @@ export const DEFAULT_CARGO_MODULOS: Record<"admin" | "gestor" | "colaborador", C
     timer: mk(true, ["usar"]),
     clientes: mk(true, CRUD),
     organizacoes: mk(true, CRUD),
+    cadastros: mk(true, CRUD),
     equipe: mk(true, [...CRUD, "verCusto"]),
-    timesheet: mk(true, ["submeter", "aprovar", "faturar"]),
+    timesheet: mk(true, ["fechar", "aprovar", "faturar"]),
     relatorios: mk(true, ["exportar"]),
     financeiro: mk(true, CRUD),
     notificacoes: mk(true, ["marcar"]),
@@ -66,21 +67,34 @@ export const DEFAULT_CARGO_MODULOS: Record<"admin" | "gestor" | "colaborador", C
     timer: mk(true, ["usar"]),
     clientes: mk(true, CRUD),
     organizacoes: mk(true, CRUD),
+    cadastros: mk(true), // só leitura; estrutura de cadastros é do admin
     equipe: mk(true), // só leitura, sem verCusto
     timesheet: mk(true, ["aprovar"]),
     relatorios: mk(true, ["exportar"]),
     financeiro: mk(true, CRUD),
     notificacoes: mk(true, ["marcar"]),
   },
-  colaborador: {
+  profissional: {
     dashboard: mk(true, [], "proprio"),
     board: mk(true, ["criar", "editar"], "proprio"),
     calendario: mk(true, ["criar", "editar"], "proprio"),
     timer: mk(true, ["usar"], "proprio"),
     clientes: mk(true),
     organizacoes: mk(true),
-    timesheet: mk(true, ["submeter"], "proprio"),
+    timesheet: mk(true, ["fechar"], "proprio"),
     relatorios: mk(true),
     notificacoes: mk(true, ["marcar"], "proprio"),
   },
 };
+
+/**
+ * Chave legada do cargo padrão de execução: empresas criadas antes do rename
+ * COLABORADOR→PROFISSIONAL ainda podem ter `chave: "colaborador"` no banco.
+ * Use os helpers abaixo em vez de comparar a chave diretamente.
+ */
+export const CHAVE_PROFISSIONAL = "profissional";
+export const CHAVE_PROFISSIONAL_LEGADA = "colaborador";
+
+export function isCargoProfissional(chave: string | undefined | null): boolean {
+  return chave === CHAVE_PROFISSIONAL || chave === CHAVE_PROFISSIONAL_LEGADA;
+}

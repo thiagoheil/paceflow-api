@@ -97,7 +97,7 @@ export class FakeRolePermissions implements RolePermissionsPort {
     const cargo = this.empresaRepo.cargos.find(
       (c) => c.id === cargoId && c.empresaId === empresaId,
     );
-    const modulos = cargo?.modulos ?? DEFAULT_CARGO_MODULOS.colaborador;
+    const modulos = cargo?.modulos ?? DEFAULT_CARGO_MODULOS.profissional;
     return {
       role: cargo?.chave ?? cargoId,
       permissions: flattenPermissions(modulos),

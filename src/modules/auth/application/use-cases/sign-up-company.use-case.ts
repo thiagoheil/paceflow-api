@@ -89,9 +89,9 @@ export class SignUpCompanyUseCase implements UseCase<SignUpCompanyInput, AuthRes
         },
         {
           id: randomUUID(),
-          chave: "colaborador",
-          nome: "Colaborador",
-          modulos: DEFAULT_CARGO_MODULOS.colaborador,
+          chave: "profissional",
+          nome: "Profissional",
+          modulos: DEFAULT_CARGO_MODULOS.profissional,
         },
       ],
     });

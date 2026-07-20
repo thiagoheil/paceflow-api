@@ -25,7 +25,7 @@ export const MEMBER_REPOSITORY = Symbol("MEMBER_REPOSITORY");
 
 export interface CargoPadrao {
   id: string;
-  chave: "admin" | "gestor" | "colaborador";
+  chave: "admin" | "gestor" | "profissional";
   nome: string;
   modulos: CargoModulos;
 }
